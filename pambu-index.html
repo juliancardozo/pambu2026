@@ -1043,298 +1043,469 @@
       });
     }
 
-    // ---------- THREE.JS WORLD ----------
+    // ---------- THREE.JS · OMBÚ DIGITAL ----------
+    // A procedural, seeded "digital ombú": a low robust trunk, a wide horizontal
+    // canopy of clustered foliage, downward roots and living energy nodes.
+    // Structure (scroll growth), breathing (absolute time) and pointer parallax
+    // are kept as independent, frame-rate-independent layers.
     const canvas = document.getElementById('webgl');
     const fallback = document.getElementById('fallback-canvas');
     const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    let scene, camera, renderer, world, core, rings, fragments, particles, roots, portal, nodes;
+
+    let scene, camera, renderer, world;
+    let trunkMesh, seedMesh, crownGroup, branchMesh, canopyGroup, canopy, rootsGroup, energy;
+    let keyLight, fillLight, coreLight;      // direct refs — never scan scene.children per frame
+    let running = true, lastTime = 0;
+    let scrollProgress = 0, scrollSmooth = 0;
     let mouseX = 0, mouseY = 0, smoothX = 0, smoothY = 0;
-    let scrollProgress = 0;
     let lastChapter = -1;
+    const disposables = [];                  // geometries/materials to free on teardown
 
+    // ---- math + deterministic RNG (fixed seed → reproducible tree) ----
     function lerp(a,b,t){ return a + (b-a)*t; }
-    function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
-    function ease(t){ return t*t*(3-2*t); }
-    function keyframe(values, t) {
-      const scaled = clamp(t,0,1) * (values.length - 1);
-      const i = Math.floor(scaled);
-      const f = ease(scaled - i);
-      return lerp(values[i], values[Math.min(i+1, values.length-1)], f);
+    function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+    function smoothstep(t){ t = clamp(t,0,1); return t*t*(3-2*t); }
+    // exponential damping — same result regardless of frame rate (dt in seconds)
+    function damp(cur, tgt, lambda, dt){ return lerp(cur, tgt, 1 - Math.exp(-lambda*dt)); }
+    function mulberry32(a){ return function(){ a|=0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a>>>15, 1 | a); t = t + Math.imul(t ^ t>>>7, 61 | t) ^ t; return ((t ^ t>>>14) >>> 0) / 4294967296; }; }
+    const SEED = 20240613;
+
+    // ---- quality tiers ----
+    function pickTier(){
+      const w = innerWidth;
+      const mem = navigator.deviceMemory || 4;
+      const cores = navigator.hardwareConcurrency || 4;
+      if (w < 720 || mem <= 3 || cores <= 4) return 'low';
+      if (w < 1280 || mem <= 6) return 'medium';
+      return 'high';
+    }
+    const TIER = ({
+      high:   { leaves: 2400, tube: 24, dust: 1400, pr: 1.75, aa: true  },
+      medium: { leaves: 1400, tube: 16, dust: 800,  pr: 1.5,  aa: true  },
+      low:    { leaves: 650,  tube: 10, dust: 380,  pr: 1.25, aa: false }
+    })[pickTier()];
+
+    // ---- merge indexed BufferGeometries into one (fewer draw calls) ----
+    function mergeGeos(geos){
+      let vtx = 0, idx = 0;
+      geos.forEach(g => { vtx += g.attributes.position.count; idx += g.index.count; });
+      const pos = new Float32Array(vtx*3), nor = new Float32Array(vtx*3), uv = new Float32Array(vtx*2);
+      const index = new Uint32Array(idx);
+      let vo = 0, io = 0, base = 0;
+      geos.forEach(g => {
+        pos.set(g.attributes.position.array, vo*3);
+        if (g.attributes.normal) nor.set(g.attributes.normal.array, vo*3);
+        if (g.attributes.uv) uv.set(g.attributes.uv.array, vo*2);
+        const gi = g.index.array;
+        for (let i=0;i<gi.length;i++) index[io+i] = gi[i] + base;
+        vo += g.attributes.position.count; io += gi.length; base += g.attributes.position.count;
+        g.dispose();
+      });
+      const m = new THREE.BufferGeometry();
+      m.setAttribute('position', new THREE.BufferAttribute(pos,3));
+      m.setAttribute('normal', new THREE.BufferAttribute(nor,3));
+      m.setAttribute('uv', new THREE.BufferAttribute(uv,2));
+      m.setIndex(new THREE.BufferAttribute(index,1));
+      m.computeBoundingSphere();
+      return m;
     }
 
-    function makeCurve(points, color, opacity=.35) {
-      const curve = new THREE.CatmullRomCurve3(points);
-      const geometry = new THREE.TubeGeometry(curve, 96, .022, 6, false);
-      const material = new THREE.MeshBasicMaterial({ color, transparent:true, opacity, blending:THREE.AdditiveBlending, depthWrite:false });
-      return new THREE.Mesh(geometry, material);
+    // ---- build the whole ombú deterministically ----
+    function buildOmbu(){
+      const rnd = mulberry32(SEED);
+      world = new THREE.Group();
+      world.position.y = -0.7;                 // low, robust centre of mass
+      scene.add(world);
+
+      const barkMat = new THREE.MeshStandardMaterial({ color:0x1b1712, roughness:.86, metalness:.04, emissive:0x0b1a06, emissiveIntensity:.16 });
+      disposables.push(barkMat);
+      const tubeSeg = TIER.tube;
+
+      // Thick, swollen ombú trunk with a buttressed base (its signature), lathed.
+      const prof = [[1.25,-2.7],[1.08,-2.35],[0.82,-1.7],[0.62,-1.0],[0.5,-0.3],[0.44,0.2],[0.4,0.5]]
+        .map(p => new THREE.Vector2(p[0], p[1]));
+      const trunkGeo = new THREE.LatheGeometry(prof, Math.max(16, tubeSeg));
+      disposables.push(trunkGeo);
+      trunkMesh = new THREE.Mesh(trunkGeo, barkMat);
+      world.add(trunkMesh);
+
+      // Crown = branches + canopy + energy, scaled from the trunk top so it "grows".
+      const top = new THREE.Vector3(0.05, 0.45, -0.03);
+
+      // Seed — the origin. Prominent and glowing at the start, opens as the tree sprouts.
+      const seedGeo = new THREE.IcosahedronGeometry(0.36, 1);
+      const seedMat = new THREE.MeshStandardMaterial({ color:0x20300f, emissive:0x3a6a16, emissiveIntensity:1.1, roughness:.38, metalness:.25, flatShading:true });
+      disposables.push(seedGeo, seedMat);
+      seedMesh = new THREE.Mesh(seedGeo, seedMat);
+      seedMesh.position.copy(top);
+      world.add(seedMesh);
+      crownGroup = new THREE.Group();
+      crownGroup.position.copy(top);
+      world.add(crownGroup);
+
+      // Recursive bifurcation. Branches fan wide & horizontal, then droop (ombú).
+      const branchGeos = [];
+      const leafAnchors = [];
+      function growBranch(origin, dir, len, rad, level){
+        const steps = 4;
+        const pts = [origin.clone().sub(top)];      // local to crownGroup
+        let p = origin.clone(), d = dir.clone().normalize();
+        for (let s=1;s<=steps;s++){
+          d.y += 0.05 + level * 0.06;               // lift → araucaria branches curve upward
+          d.x += (rnd()-0.5) * 0.24;
+          d.z += (rnd()-0.5) * 0.24;
+          d.normalize();
+          p = p.clone().addScaledVector(d, len/steps);
+          pts.push(p.clone().sub(top));
+        }
+        const curve = new THREE.CatmullRomCurve3(pts);
+        branchGeos.push(new THREE.TubeGeometry(curve, Math.max(6, tubeSeg), rad, level < 1 ? 6 : 4, false));
+        const tipWorld = p.clone();
+        if (level >= 2){
+          leafAnchors.push(tipWorld.clone().sub(top));
+          return;
+        }
+        const kids = 2;
+        for (let k=0;k<kids;k++){
+          const forward = pts[pts.length-1].clone().sub(pts[pts.length-2]).normalize();
+          const a = rnd()*Math.PI*2, spread = 0.6 + rnd()*0.55;
+          forward.addScaledVector(new THREE.Vector3(Math.cos(a), 0, Math.sin(a)), spread);
+          forward.y = Math.abs(forward.y) + 0.35;          // children rise (araucaria candelabra)
+          forward.normalize();
+          growBranch(tipWorld, forward, len*(0.6 + rnd()*0.16), rad*0.6, level+1);
+        }
+      }
+      const MAIN = 5;                                        // few, thick structural limbs
+      for (let i=0;i<MAIN;i++){
+        const a = (i/MAIN)*Math.PI*2 + rnd()*0.4;
+        const outward = 0.5 + rnd()*0.3;                     // little spread, strong upward reach
+        const dir = new THREE.Vector3(Math.cos(a)*outward, 1.0 + rnd()*0.3, Math.sin(a)*outward).normalize();
+        growBranch(top.clone(), dir, 2.3 + rnd()*0.7, 0.26, 0);   // thicker limbs
+      }
+      const branchGeo = mergeGeos(branchGeos);
+      disposables.push(branchGeo);
+      branchMesh = new THREE.Mesh(branchGeo, barkMat);
+      crownGroup.add(branchMesh);
+
+      // Canopy — flattened ellipsoidal clusters of instanced leaves, dense near tips,
+      // with internal gaps and an irregular border. Never a sphere.
+      const leafGeo = new THREE.IcosahedronGeometry(0.5, 0);
+      const leafMat = new THREE.MeshStandardMaterial({ color:0x27492b, emissive:0x0c220f, emissiveIntensity:.32, roughness:.78, metalness:.02, flatShading:true, transparent:true, opacity:1 });
+      disposables.push(leafGeo, leafMat);
+      const LEAVES = TIER.leaves;
+      canopy = new THREE.InstancedMesh(leafGeo, leafMat, LEAVES);
+      canopy.frustumCulled = false;
+      const dummy = new THREE.Object3D();
+      const perCluster = Math.max(1, Math.floor(LEAVES / leafAnchors.length));
+      let li = 0;
+      for (const anchor of leafAnchors){
+        for (let j=0; j<perCluster && li<LEAVES; j++){
+          const r = Math.cbrt(rnd());                       // denser centre
+          const theta = rnd()*Math.PI*2, phi = Math.acos(2*rnd()-1);
+          // flattened ellipsoid: wide in x/z, short in y → horizontal canopy
+          const x = anchor.x + Math.sin(phi)*Math.cos(theta)*r*1.55;
+          const y = anchor.y + Math.cos(phi)*r*0.55 + 0.1;
+          const z = anchor.z + Math.sin(phi)*Math.sin(theta)*r*1.55;
+          dummy.position.set(x, y, z);
+          dummy.scale.setScalar(0.16 + rnd()*0.5);
+          dummy.rotation.set(rnd()*6.28, rnd()*6.28, rnd()*6.28);
+          dummy.updateMatrix();
+          canopy.setMatrixAt(li++, dummy.matrix);
+        }
+      }
+      canopy.count = li;
+      canopy.instanceMatrix.needsUpdate = true;
+      canopyGroup = new THREE.Group();
+      canopyGroup.add(canopy);
+      crownGroup.add(canopyGroup);
+
+      // Roots — downward + lateral only (lower hemisphere), fewer and thinner.
+      const rootGeos = [];
+      for (let i=0;i<9;i++){
+        const a = (i/9)*Math.PI*2 + rnd()*0.35;
+        const spread = 0.55 + rnd()*0.7;
+        const pts = [new THREE.Vector3(Math.cos(a)*0.14, -2.0, Math.sin(a)*0.14)];
+        let p = pts[0].clone();
+        let d = new THREE.Vector3(Math.cos(a)*spread, -0.7, Math.sin(a)*spread).normalize();
+        for (let s=1;s<=4;s++){
+          d.y -= 0.16; d.x += (rnd()-0.5)*0.3; d.z += (rnd()-0.5)*0.3; d.normalize();
+          p = p.clone().addScaledVector(d, 0.7); pts.push(p.clone());
+        }
+        rootGeos.push(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), tubeSeg, 0.055, 5, false));
+      }
+      const rootGeo = mergeGeos(rootGeos);
+      const rootMat = new THREE.MeshStandardMaterial({ color:0x15110c, roughness:.9, metalness:.03, emissive:0x0a1406, emissiveIntensity:.2, transparent:true, opacity:1 });
+      disposables.push(rootGeo, rootMat);
+      rootsGroup = new THREE.Group();
+      rootsGroup.add(new THREE.Mesh(rootGeo, rootMat));
+      world.add(rootsGroup);
+
+      // Energy nodes — instanced glowing points at leaf clusters (digital pulse).
+      const nodeGeo = new THREE.SphereGeometry(0.5, 8, 8);
+      const nodeMat = new THREE.MeshBasicMaterial({ color:0x3d63ff, transparent:true, opacity:0, blending:THREE.AdditiveBlending, depthWrite:false });
+      disposables.push(nodeGeo, nodeMat);
+      const NODES = Math.min(48, leafAnchors.length);
+      energy = new THREE.InstancedMesh(nodeGeo, nodeMat, NODES);
+      energy.frustumCulled = false;
+      energy.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+      energy.userData.base = [];
+      for (let i=0;i<NODES;i++){
+        const a = leafAnchors[i % leafAnchors.length];
+        energy.userData.base.push(a.clone());
+      }
+      crownGroup.add(energy);
+
+      // Soft dust halo around the canopy (subtle depth, not a full particle storm).
+      const dustN = TIER.dust;
+      const dpos = new Float32Array(dustN*3);
+      for (let i=0;i<dustN;i++){
+        const r = 2 + Math.pow(rnd(),0.6)*4.5;
+        const a = rnd()*Math.PI*2;
+        dpos[i*3]   = Math.cos(a)*r;
+        dpos[i*3+1] = 1.2 + (rnd()-0.5)*3.2;
+        dpos[i*3+2] = Math.sin(a)*r;
+      }
+      const dgeo = new THREE.BufferGeometry();
+      dgeo.setAttribute('position', new THREE.BufferAttribute(dpos,3));
+      const dmat = new THREE.PointsMaterial({ color:0xdfffce, size:0.03, transparent:true, opacity:.5, blending:THREE.AdditiveBlending, depthWrite:false });
+      disposables.push(dgeo, dmat);
+      const dust = new THREE.Points(dgeo, dmat);
+      dust.name = 'dust';
+      world.add(dust);
+      world.userData.dust = dust;
     }
 
-    function initThree() {
-      if (!window.THREE) { initFallback(); return; }
+    function initThree(){
+      if (!window.THREE) { initFallback('no-three'); return; }
       try {
         scene = new THREE.Scene();
-        scene.fog = new THREE.FogExp2(0x08080a, .042);
-        camera = new THREE.PerspectiveCamera(48, innerWidth/innerHeight, .1, 100);
-        camera.position.set(0,0,12);
+        scene.fog = new THREE.FogExp2(0x08080a, 0.05);
+        camera = new THREE.PerspectiveCamera(46, innerWidth/innerHeight, 0.1, 100);
+        camera.position.set(0, 0.6, 11);
 
-        renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias: innerWidth < 1600, powerPreference:'high-performance' });
-        renderer.setPixelRatio(Math.min(devicePixelRatio, 1.75));
+        renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias: TIER.aa, powerPreference:'high-performance' });
+        renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.pr));
         renderer.setSize(innerWidth, innerHeight);
         renderer.outputEncoding = THREE.sRGBEncoding;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.05;
 
-        scene.add(new THREE.AmbientLight(0xffffff, .32));
-        const key = new THREE.PointLight(0x3d63ff, 10, 18, 2);
-        key.position.set(4,5,6); scene.add(key); key.userData.role='key';
-        const fill = new THREE.PointLight(0x7560ff, 7, 14, 2);
-        fill.position.set(-5,-2,2); scene.add(fill); fill.userData.role='fill';
+        scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+        keyLight = new THREE.PointLight(0x9fd8ff, 8, 22, 2);   keyLight.position.set(4, 6, 6);   scene.add(keyLight);
+        fillLight = new THREE.PointLight(0x7560ff, 5, 18, 2);  fillLight.position.set(-5, 1, 3); scene.add(fillLight);
+        coreLight = new THREE.PointLight(0x3d63ff, 6, 9, 2);   coreLight.position.set(0, -0.2, 0); scene.add(coreLight);
 
-        world = new THREE.Group();
-        scene.add(world);
+        buildOmbu();
 
-        // Living central reactor.
-        const coreMat = new THREE.MeshPhysicalMaterial({
-          color:0x17171b,
-          emissive:0x314308,
-          emissiveIntensity:.55,
-          metalness:.72,
-          roughness:.17,
-          clearcoat:1,
-          clearcoatRoughness:.12,
-          iridescence:.55,
-          iridescenceIOR:1.35
-        });
-        core = new THREE.Mesh(new THREE.IcosahedronGeometry(1.35, 4), coreMat);
-        core.scale.set(1, .92, 1.08);
-        world.add(core);
+        addEventListener('resize', onResize, { passive:true });
+        addEventListener('pointermove', onPointerMove, { passive:true });
+        document.addEventListener('visibilitychange', onVisibility);
+        canvas.addEventListener('pointerdown', onCanvasPress);
 
-        // Mechanical rings.
-        rings = new THREE.Group();
-        for (let i=0; i<6; i++) {
-          const mat = new THREE.MeshStandardMaterial({
-            color: i % 2 ? 0x303038 : 0xbddf42,
-            emissive: i % 2 ? 0x050508 : 0x223400,
-            emissiveIntensity:.45,
-            metalness:.85,
-            roughness:.24,
-            transparent:true,
-            opacity:.74
-          });
-          const ring = new THREE.Mesh(new THREE.TorusGeometry(2.2 + i*.44, .035 + (i%2)*.02, 10, 180), mat);
-          ring.rotation.set(i*.43, i*.27, i*.18);
-          ring.userData.speed = (i%2?1:-1) * (.0014 + i*.00025);
-          rings.add(ring);
+        if (prefersReduced){
+          // Static, well-composed frame: fully grown ombú, no animation loop.
+          scrollSmooth = scrollProgress = 0.5;
+          poseWorld(0, 0);
+          renderer.render(scene, camera);
+        } else {
+          running = document.visibilityState !== 'hidden';
+          requestAnimationFrame(animate);
         }
-        world.add(rings);
-
-        // Organic circuit roots.
-        roots = new THREE.Group();
-        for (let i=0; i<26; i++) {
-          const a = (i/26) * Math.PI*2;
-          const radius = 1.1 + (i%4)*.13;
-          const points=[];
-          for(let j=0;j<7;j++){
-            const d = j*.75;
-            points.push(new THREE.Vector3(
-              Math.cos(a)*radius + Math.sin(j*1.7+i)*.14 + Math.cos(a)*d,
-              Math.sin(a)*radius + Math.cos(j*1.3+i)*.14 + Math.sin(a)*d,
-              Math.sin(j*.9+i)*.32 - d*.18
-            ));
-          }
-          roots.add(makeCurve(points, i%3===0 ? 0x3d63ff : 0x53606b, i%3===0 ? .45 : .22));
-        }
-        world.add(roots);
-
-        // Floating fragments.
-        fragments = new THREE.Group();
-        const geos = [new THREE.BoxGeometry(.22,.22,.22), new THREE.OctahedronGeometry(.18), new THREE.TetrahedronGeometry(.22)];
-        for(let i=0;i<95;i++){
-          const mat = new THREE.MeshStandardMaterial({
-            color: i%7===0 ? 0x3d63ff : 0x34343c,
-            emissive: i%7===0 ? 0x263600 : 0x000000,
-            emissiveIntensity:.7,
-            metalness:.6,
-            roughness:.35
-          });
-          const m = new THREE.Mesh(geos[i%geos.length], mat);
-          const r = 3.1 + Math.random()*5.2;
-          const a = Math.random()*Math.PI*2;
-          m.position.set(Math.cos(a)*r, (Math.random()-.5)*7, Math.sin(a)*r);
-          m.rotation.set(Math.random()*3,Math.random()*3,Math.random()*3);
-          m.scale.setScalar(.55+Math.random()*1.8);
-          m.userData.base = m.position.clone();
-          m.userData.offset = Math.random()*10;
-          fragments.add(m);
-        }
-        world.add(fragments);
-
-        // Particle field.
-        const pCount = innerWidth < 720 ? 900 : 1900;
-        const positions = new Float32Array(pCount*3);
-        const sizes = new Float32Array(pCount);
-        for(let i=0;i<pCount;i++){
-          const r = 3 + Math.random()*14;
-          const a = Math.random()*Math.PI*2;
-          positions[i*3] = Math.cos(a)*r;
-          positions[i*3+1] = (Math.random()-.5)*13;
-          positions[i*3+2] = Math.sin(a)*r;
-          sizes[i]=Math.random();
-        }
-        const pg = new THREE.BufferGeometry();
-        pg.setAttribute('position', new THREE.BufferAttribute(positions,3));
-        pg.setAttribute('aSize', new THREE.BufferAttribute(sizes,1));
-        const pm = new THREE.PointsMaterial({ color:0xdfffa0, size:.035, transparent:true, opacity:.72, blending:THREE.AdditiveBlending, depthWrite:false });
-        particles = new THREE.Points(pg,pm);
-        world.add(particles);
-
-        // Exit portal.
-        portal = new THREE.Group();
-        const pRing = new THREE.Mesh(
-          new THREE.TorusGeometry(4.7,.09,16,200),
-          new THREE.MeshBasicMaterial({color:0x3d63ff,transparent:true,opacity:.35,blending:THREE.AdditiveBlending})
-        );
-        portal.add(pRing);
-        for(let i=0;i<18;i++){
-          const spoke = new THREE.Mesh(
-            new THREE.BoxGeometry(.018,1.25,.018),
-            new THREE.MeshBasicMaterial({color:0x3d63ff,transparent:true,opacity:.2})
-          );
-          spoke.position.y=4.1;
-          spoke.rotation.z=(i/18)*Math.PI*2;
-          const holder=new THREE.Group(); holder.rotation.z=(i/18)*Math.PI*2; holder.add(spoke); portal.add(holder);
-        }
-        portal.rotation.x=Math.PI/2;
-        portal.position.z=-7;
-        portal.visible=false;
-        world.add(portal);
-
-        // Network nodes for the digital-presence chapter.
-        nodes = new THREE.Group();
-        for(let i=0;i<32;i++){
-          const node = new THREE.Mesh(
-            new THREE.SphereGeometry(.055 + Math.random()*.08, 12, 12),
-            new THREE.MeshBasicMaterial({color:i%4===0?0xffb22e:0x9ba1ac,transparent:true,opacity:.7})
-          );
-          node.position.set((Math.random()-.5)*10,(Math.random()-.5)*7,(Math.random()-.5)*7);
-          nodes.add(node);
-        }
-        nodes.visible=false;
-        world.add(nodes);
-
-        window.addEventListener('resize', onResize, {passive:true});
-        window.addEventListener('pointermove', e => {
-          mouseX = (e.clientX/innerWidth - .5)*2;
-          mouseY = (e.clientY/innerHeight - .5)*2;
-        }, {passive:true});
-        canvas.addEventListener('pointerdown', () => {
-          if (!core) return;
-          blip(730,.1);
-          if (window.gsap) gsap.to(core.scale,{x:1.18,y:1.02,z:1.24,duration:.18,yoyo:true,repeat:1,ease:'power2.out'});
-        });
-        animate();
-      } catch(err) {
-        console.warn('Three.js fallback:', err);
-        initFallback();
+      } catch (err){
+        console.error('[pambu] WebGL init failed, using 2D fallback:', err);
+        initFallback('error');
       }
     }
 
     function onResize(){
       if (!camera || !renderer) return;
-      camera.aspect=innerWidth/innerHeight;
+      camera.aspect = innerWidth/innerHeight;
       camera.updateProjectionMatrix();
-      renderer.setPixelRatio(Math.min(devicePixelRatio,1.75));
-      renderer.setSize(innerWidth,innerHeight);
+      renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.pr));
+      renderer.setSize(innerWidth, innerHeight);
+      if (prefersReduced) renderer.render(scene, camera);
+    }
+    function onPointerMove(e){
+      mouseX = (e.clientX/innerWidth - 0.5) * 2;
+      mouseY = (e.clientY/innerHeight - 0.5) * 2;
+    }
+    function onVisibility(){
+      if (document.visibilityState === 'hidden') { running = false; }
+      else if (!prefersReduced && !running) { running = true; lastTime = 0; requestAnimationFrame(animate); }
+    }
+    function onCanvasPress(){
+      if (!coreLight) return;
+      blip(730, 0.1);
+      if (window.gsap) gsap.fromTo(coreLight, { intensity: 14 }, { intensity: 6, duration: 0.5, ease:'power2.out' });
     }
 
-    function updateWorld(time){
-      if (!world) return;
-      const t=scrollProgress;
-      const chapterIndex=Math.min(chapters.length-1,Math.floor(t*chapters.length));
-      portal.visible = t>.76;
-      nodes.visible = t>.58;
+    // Apply scroll growth + breathing + pointer parallax. dt in seconds, time absolute ms.
+    function poseWorld(time, dt){
+      const g = scrollSmooth;                                  // 0..1 smoothed scroll
+      const chapterIndex = Math.min(chapters.length-1, Math.floor(scrollProgress * chapters.length));
 
-      const camX=keyframe([0,2.4,-2.8,3.2,-3.5,.4,0],t);
-      const camY=keyframe([0,.6,1.2,-1.1,.9,-.2,0],t);
-      const camZ=keyframe([12,9.1,6.6,5.2,5.6,8.4,12],t);
-      smoothX += (mouseX-smoothX)*.035;
-      smoothY += (mouseY-smoothY)*.035;
-      camera.position.x=camX+smoothX*.38;
-      camera.position.y=camY-smoothY*.26;
-      camera.position.z=camZ;
-      camera.lookAt(keyframe([0,.2,-.3,.2,-.2,0,0],t), keyframe([0,.2,.4,-.2,.4,0,0],t), keyframe([0,-.8,-1,-1.4,-1,-4,0],t));
+      // --- semantic reveals (smooth, reversible) ---
+      const rootsReveal  = smoothstep((g - 0.05) / 0.28);
+      const branchReveal = smoothstep((g - 0.06) / 0.30);
+      const canopyReveal = smoothstep((g - 0.20) / 0.34);
+      const energyReveal = smoothstep((g - 0.55) / 0.25);
+      const opening      = smoothstep((g - 0.82) / 0.18);      // contacto: crown opens
 
-      world.rotation.y = t*Math.PI*2.05 + smoothX*.09;
-      world.rotation.x = Math.sin(t*Math.PI*3)*.18 + smoothY*.05;
-      world.position.z = keyframe([0,-.8,-1.4,-2,-1.3,1.5,0],t);
+      const breathe = Math.sin(time * 0.0007) * 0.02;          // slow, from absolute time
+      const sprout = smoothstep(g / 0.10);                     // 0 = pure seed, 1 = sprouted
 
-      core.rotation.x=time*.00022;
-      core.rotation.y=time*.00031;
-      const pulse=1+Math.sin(time*.0018)*.035;
-      core.scale.set(pulse, pulse*.92, pulse*1.08);
+      // Seed: prominent + pulsing at the start, opens/fades as the tree sprouts.
+      const sd = 1 - sprout;
+      seedMesh.visible = sd > 0.02;
+      const seedPulse = 1 + Math.sin(time * 0.002) * 0.08 * sd;
+      seedMesh.scale.set((0.45 + 0.55*sd) * seedPulse, (0.6 + 0.65*sd) * seedPulse, (0.45 + 0.55*sd) * seedPulse);
+      seedMesh.material.emissiveIntensity = 0.35 + sd * 1.1;
 
-      rings.children.forEach((ring,i)=>{
-        ring.rotation.z += ring.userData.speed;
-        ring.rotation.y += ring.userData.speed*.55;
-        ring.material.opacity=.28+.55*Math.abs(Math.sin(t*Math.PI*(1.1+i*.08)+i));
-      });
-      roots.rotation.z=-t*Math.PI*.9;
-      roots.scale.setScalar(.9+t*.35);
-      particles.rotation.y=time*.00006+t*.8;
-      particles.rotation.x=Math.sin(time*.00014)*.12;
+      // crown grows from the seed; nearly invisible at the start (no twig), opens for the CTA
+      const crownScale = 0.03 + branchReveal * 0.99 + breathe;
+      crownGroup.scale.setScalar(crownScale);
+      crownGroup.position.y = 0.45 + opening * 0.5;
+      crownGroup.rotation.y = smoothX * 0.12 + Math.sin(time*0.0004) * 0.03;
 
-      fragments.children.forEach((m,i)=>{
-        const q=time*.00045+m.userData.offset;
-        m.position.y=m.userData.base.y+Math.sin(q+i)*.25;
-        m.rotation.x+=.001+(i%5)*.00015;
-        m.rotation.y-=.0012;
-      });
+      canopyGroup.scale.setScalar(0.35 + canopyReveal * (0.8 + opening*0.3) + breathe*0.5);
+      canopy.material.opacity = canopyReveal;                 // copa stays full for the finale
 
-      if(nodes.visible){
-        nodes.rotation.y=-t*2.2+time*.00008;
-        nodes.children.forEach((n,i)=>{ n.scale.setScalar(.65+Math.sin(time*.0015+i)*.35); });
+      rootsGroup.scale.set(1, 0.15 + rootsReveal * 0.85, 1);
+      rootsGroup.children[0].material.opacity = 0.25 + rootsReveal * 0.75;
+
+      trunkMesh.material.emissiveIntensity = 0.16 + (1 - branchReveal) * 0.5;   // seed glows before growth
+
+      // energy nodes: pulse + reveal only when needed (cheap per-frame instancing)
+      energy.visible = energyReveal > 0.01;
+      if (energy.visible){
+        energy.material.opacity = energyReveal * 0.9;
+        const dummy = energy.userData.dummy || (energy.userData.dummy = new THREE.Object3D());
+        const base = energy.userData.base;
+        for (let i=0;i<base.length;i++){
+          const s = (0.06 + 0.05 * (0.5 + 0.5*Math.sin(time*0.003 + i))) * energyReveal;
+          dummy.position.copy(base[i]);
+          dummy.scale.setScalar(s);
+          dummy.updateMatrix();
+          energy.setMatrixAt(i, dummy.matrix);
+        }
+        energy.instanceMatrix.needsUpdate = true;
       }
-      if(portal.visible){
-        portal.rotation.z=time*.00018+t*2;
-        portal.scale.setScalar(.65+(t-.76)*2.45);
-      }
 
-      const lights=scene.children.filter(o=>o.isPointLight);
-      if(lights[0]) lights[0].intensity=7+Math.sin(time*.0012)*2.2;
-      if(lights[1]) lights[1].intensity=5+Math.cos(time*.001)*1.5;
+      // dust drifts slowly (absolute time, no accumulation)
+      const dust = world.userData.dust;
+      if (dust){ dust.rotation.y = time * 0.00004 + g * 0.4; dust.material.opacity = 0.25 + canopyReveal*0.3; }
 
-      if(chapterIndex!==lastChapter){
-        lastChapter=chapterIndex;
-        if(soundOn) blip(280+chapterIndex*75,.12);
+      // world sway — pointer parallax only, no full rotation (silhouette stays readable)
+      world.rotation.y = smoothX * 0.16;
+      world.rotation.x = smoothY * 0.05;
+
+      // --- camera: stable framing, gentle dolly; keep canopy centred and clear of text ---
+      // Journey: eye-level at the seed → rise along the trunk → descend and look UP,
+      // ending framed on the crown (copa), not the seed.
+      const mobile = innerWidth < 760;
+      const camZ = lerp(12.6, 11.2, canopyReveal) - opening * 1.0 + (mobile ? 2.6 : 0);
+      const camY = 1.3 + g * 0.6 - opening * 2.9 - smoothY * 0.25;
+      const camX = smoothX * 0.5;
+      camera.position.set(camX, camY, camZ);
+      camera.lookAt(0, lerp(0.4, 2.2, g), 0);
+
+      // accent per chapter, applied to core light + energy (controlled colour)
+      if (chapterIndex !== lastChapter){
+        lastChapter = chapterIndex;
+        const sec = chapters[chapterIndex];
+        const hex = sec && sec.dataset.accent;
+        if (hex){ coreLight.color.set(hex); energy.material.color.set(hex); }
+        if (soundOn) blip(280 + chapterIndex*70, 0.12);
       }
+      coreLight.intensity = 5 + Math.sin(time*0.0015)*2 + (1-branchReveal)*4;   // palpitating seed
     }
 
-    function animate(time=0){
+    function animate(time){
+      if (!running) return;
       requestAnimationFrame(animate);
-      if(!renderer || !scene || !camera) return;
-      if(!prefersReduced) updateWorld(time);
-      renderer.render(scene,camera);
+      if (!renderer || !scene || !camera) return;
+      const dt = lastTime ? Math.min(0.05, (time - lastTime) / 1000) : 0.016;
+      lastTime = time;
+      // frame-rate-independent smoothing of scroll + pointer
+      scrollSmooth = damp(scrollSmooth, scrollProgress, 6, dt);
+      smoothX = damp(smoothX, mouseX, 3, dt);
+      smoothY = damp(smoothY, mouseY, 3, dt);
+      poseWorld(time, dt);
+      renderer.render(scene, camera);
     }
 
-    // Lightweight 2D fallback if WebGL or libraries are unavailable.
-    function initFallback(){
-      canvas.style.display='none';
-      fallback.style.display='block';
-      const ctx=fallback.getContext('2d');
-      function size(){ fallback.width=innerWidth*devicePixelRatio; fallback.height=innerHeight*devicePixelRatio; ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0); }
-      size(); addEventListener('resize',size);
+    // ---------- 2D FALLBACK · OMBÚ SILHOUETTE ----------
+    // Deterministic canopy silhouette so the metaphor survives without WebGL.
+    function initFallback(reason){
+      if (reason) console.warn('[pambu] 2D fallback active:', reason);
+      if (renderer) { try { renderer.dispose(); } catch(_){} }
+      canvas.style.display = 'none';
+      fallback.style.display = 'block';
+      const ctx = fallback.getContext('2d');
+      if (!ctx) return;
+      function size(){ fallback.width = innerWidth*devicePixelRatio; fallback.height = innerHeight*devicePixelRatio; ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0); }
+      size(); addEventListener('resize', size, { passive:true });
+
+      // Pre-compute a seeded ombú (trunk, branches, leaf blobs) once.
+      const rnd = mulberry32(SEED);
+      const branches = [], leaves = [];
+      const originX = 0, originY = 0;          // relative units, scaled at draw time
+      function limb(x, y, ang, len, wd, level){
+        const nx = x + Math.cos(ang)*len, ny = y + Math.sin(ang)*len;
+        branches.push({ x1:x, y1:y, x2:nx, y2:ny, w:wd });
+        if (level >= 2){ leaves.push({ x:nx, y:ny, r:0.9 + rnd()*1.4 }); return; }
+        const kids = level === 0 ? 3 : 2;
+        for (let k=0;k<kids;k++){
+          const spread = (rnd()-0.5) * (level===0 ? 1.5 : 1.1);
+          limb(nx, ny, ang + spread - (level===0 ? 0 : 0), len*(0.62+rnd()*0.15), wd*0.6, level+1);
+        }
+      }
+      // thick ombú trunk
+      branches.push({ x1:0, y1:2.2, x2:0, y2:0.2, w:0.72 });
+      const MAIN = 5;
+      for (let i=0;i<MAIN;i++){
+        const a = -Math.PI/2 + (i-(MAIN-1)/2)*0.4 + (rnd()-0.5)*0.16;    // fan upward
+        limb(0, 0.2, a, 1.4 + rnd()*0.5, 0.3, 0);
+      }
+      const reduced = prefersReduced;
+
       function draw(time){
-        requestAnimationFrame(draw);
-        const w=innerWidth,h=innerHeight;
+        if (!reduced) requestAnimationFrame(draw);
+        const w = innerWidth, h = innerHeight;
         ctx.clearRect(0,0,w,h);
-        const g=ctx.createRadialGradient(w*.5,h*.5,10,w*.5,h*.5,Math.max(w,h)*.65);
-        g.addColorStop(0,'rgba(61,99,255,.12)'); g.addColorStop(.32,'rgba(50,45,80,.13)'); g.addColorStop(1,'rgba(8,8,10,1)');
-        ctx.fillStyle=g; ctx.fillRect(0,0,w,h);
-        ctx.save(); ctx.translate(w/2,h/2); ctx.rotate(time*.00005+scrollProgress*4);
-        for(let i=0;i<9;i++){
-          ctx.strokeStyle=i%2?'rgba(255,255,255,.12)':'rgba(61,99,255,.25)';
-          ctx.lineWidth=1;
-          ctx.beginPath(); ctx.ellipse(0,0,80+i*33,60+i*24, i*.23,0,Math.PI*2); ctx.stroke();
+        const g = ctx.createRadialGradient(w*0.5, h*0.42, 10, w*0.5, h*0.5, Math.max(w,h)*0.7);
+        g.addColorStop(0, 'rgba(61,99,255,.10)'); g.addColorStop(.4, 'rgba(20,26,18,.10)'); g.addColorStop(1, 'rgba(8,8,10,1)');
+        ctx.fillStyle = g; ctx.fillRect(0,0,w,h);
+
+        const grow = reduced ? 0.6 : clamp(scrollProgress, 0.08, 1);
+        const S = Math.min(w, h) * 0.16;                       // unit → px
+        const cx = w*0.5, cy = h*0.62, sway = reduced ? 0 : Math.sin(time*0.0006)*0.01;
+        const accent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#3d63ff';
+        ctx.save(); ctx.translate(cx, cy); ctx.rotate(sway);
+
+        // branches
+        ctx.strokeStyle = 'rgba(244,241,233,.5)'; ctx.lineCap = 'round';
+        branches.forEach((b, i) => {
+          const gg = i === 0 ? 1 : grow;                       // trunk always drawn
+          ctx.lineWidth = Math.max(1, b.w * S * 0.5);
+          ctx.beginPath();
+          ctx.moveTo(b.x1*S, b.y1*S);
+          ctx.lineTo(b.x1*S + (b.x2-b.x1)*S*gg, b.y1*S + (b.y2-b.y1)*S*gg);
+          ctx.stroke();
+        });
+        // canopy blobs (grow + fade in)
+        const canopyA = clamp((grow-0.2)/0.5, 0, 1);
+        leaves.forEach(l => {
+          ctx.beginPath();
+          ctx.fillStyle = `rgba(49,95,52,${0.22*canopyA})`;
+          ctx.arc(l.x*S, l.y*S*0.85, l.r*S*0.55*canopyA, 0, Math.PI*2);
+          ctx.fill();
+        });
+        // energy nodes
+        if (canopyA > 0.6){
+          ctx.fillStyle = accent;
+          leaves.forEach((l, i) => { if (i % 4 === 0){ ctx.globalAlpha = 0.5 + (reduced?0:0.5*Math.sin(time*0.003+i)); ctx.beginPath(); ctx.arc(l.x*S, l.y*S*0.85, 2.2, 0, Math.PI*2); ctx.fill(); } });
+          ctx.globalAlpha = 1;
         }
         ctx.restore();
       }
