@@ -1080,9 +1080,9 @@
       return 'high';
     }
     const TIER = ({
-      high:   { leaves: 2400, tube: 24, dust: 1400, pr: 1.75, aa: true  },
-      medium: { leaves: 1400, tube: 16, dust: 800,  pr: 1.5,  aa: true  },
-      low:    { leaves: 650,  tube: 10, dust: 380,  pr: 1.25, aa: false }
+      high:   { leaves: 3400, tube: 24, dust: 1200, pr: 1.75, aa: true  },
+      medium: { leaves: 2000, tube: 16, dust: 700,  pr: 1.5,  aa: true  },
+      low:    { leaves: 950,  tube: 10, dust: 340,  pr: 1.25, aa: false }
     })[pickTier()];
 
     // ---- merge indexed BufferGeometries into one (fewer draw calls) ----
@@ -1132,6 +1132,15 @@
       // Crown = branches + canopy + energy, scaled from the trunk top so it "grows".
       const top = new THREE.Vector3(0.05, 0.45, -0.03);
 
+      // Shoulder knob welding the thick trunk to the limbs so the branches read as
+      // growing OUT of the trunk (fills the junction, no floating gap).
+      const shoulderGeo = new THREE.IcosahedronGeometry(0.52, 2);
+      disposables.push(shoulderGeo);
+      const shoulder = new THREE.Mesh(shoulderGeo, barkMat);
+      shoulder.scale.set(1.15, 0.82, 1.15);
+      shoulder.position.set(top.x, top.y - 0.14, top.z);
+      world.add(shoulder);
+
       // Seed — the origin. Prominent and glowing at the start, opens as the tree sprouts.
       const seedGeo = new THREE.IcosahedronGeometry(0.36, 1);
       const seedMat = new THREE.MeshStandardMaterial({ color:0x20300f, emissive:0x3a6a16, emissiveIntensity:1.1, roughness:.38, metalness:.25, flatShading:true });
@@ -1160,11 +1169,18 @@
         }
         const curve = new THREE.CatmullRomCurve3(pts);
         branchGeos.push(new THREE.TubeGeometry(curve, Math.max(6, tubeSeg), rad, level < 1 ? 6 : 4, false));
-        const tipWorld = p.clone();
-        if (level >= 2){
-          leafAnchors.push(tipWorld.clone().sub(top));
-          return;
+        // Foliage grows FROM the limbs: seed leaf clusters along the outer part of
+        // every non-trunk branch, tight to the wood and fuller toward the tips so the
+        // canopy closes into a dense mass (no bare branches at the finale).
+        if (level >= 1){
+          const samples = level >= 2 ? 6 : 4;
+          for (let s=0;s<samples;s++){
+            const tt = 0.3 + 0.7 * (s / (samples - 1));
+            leafAnchors.push({ p: curve.getPoint(tt), r: 0.55 + (1 - tt) * 0.25 });
+          }
         }
+        const tipWorld = p.clone();
+        if (level >= 2) return;
         const kids = 2;
         for (let k=0;k<kids;k++){
           const forward = pts[pts.length-1].clone().sub(pts[pts.length-2]).normalize();
@@ -1199,15 +1215,15 @@
       const perCluster = Math.max(1, Math.floor(LEAVES / leafAnchors.length));
       let li = 0;
       for (const anchor of leafAnchors){
+        const c = anchor.p, rad = anchor.r;                 // cluster centre sits on the branch
         for (let j=0; j<perCluster && li<LEAVES; j++){
           const r = Math.cbrt(rnd());                       // denser centre
           const theta = rnd()*Math.PI*2, phi = Math.acos(2*rnd()-1);
-          // flattened ellipsoid: wide in x/z, short in y → horizontal canopy
-          const x = anchor.x + Math.sin(phi)*Math.cos(theta)*r*1.55;
-          const y = anchor.y + Math.cos(phi)*r*0.55 + 0.1;
-          const z = anchor.z + Math.sin(phi)*Math.sin(theta)*r*1.55;
+          const x = c.x + Math.sin(phi)*Math.cos(theta)*r*rad*1.3;
+          const y = c.y + Math.cos(phi)*r*rad*1.05 + 0.04;
+          const z = c.z + Math.sin(phi)*Math.sin(theta)*r*rad*1.3;
           dummy.position.set(x, y, z);
-          dummy.scale.setScalar(0.16 + rnd()*0.5);
+          dummy.scale.setScalar(0.14 + rnd()*0.42);
           dummy.rotation.set(rnd()*6.28, rnd()*6.28, rnd()*6.28);
           dummy.updateMatrix();
           canopy.setMatrixAt(li++, dummy.matrix);
@@ -1250,8 +1266,8 @@
       energy.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
       energy.userData.base = [];
       for (let i=0;i<NODES;i++){
-        const a = leafAnchors[i % leafAnchors.length];
-        energy.userData.base.push(a.clone());
+        const a = leafAnchors[Math.floor(i * leafAnchors.length / NODES)];
+        energy.userData.base.push(a.p.clone());
       }
       crownGroup.add(energy);
 
@@ -1367,8 +1383,9 @@
       crownGroup.position.y = 0.45 + opening * 0.5;
       crownGroup.rotation.y = smoothX * 0.12 + Math.sin(time*0.0004) * 0.03;
 
-      canopyGroup.scale.setScalar(0.35 + canopyReveal * (0.8 + opening*0.3) + breathe*0.5);
-      canopy.material.opacity = canopyReveal;                 // copa stays full for the finale
+      // Copa stays dense and full — it must never thin out or disappear at the finale.
+      canopyGroup.scale.setScalar(0.35 + canopyReveal * 0.85 + opening * 0.4 + breathe*0.5);
+      canopy.material.opacity = Math.max(canopyReveal, opening);   // never fades in the final scroll
 
       rootsGroup.scale.set(1, 0.15 + rootsReveal * 0.85, 1);
       rootsGroup.children[0].material.opacity = 0.25 + rootsReveal * 0.75;
@@ -1398,16 +1415,17 @@
       // world sway — pointer parallax only, no full rotation (silhouette stays readable)
       world.rotation.y = smoothX * 0.16;
       world.rotation.x = smoothY * 0.05;
+      world.position.y = -0.7 + opening * 0.9;               // the whole tree "passes" upward at the end
 
       // --- camera: stable framing, gentle dolly; keep canopy centred and clear of text ---
-      // Journey: eye-level at the seed → rise along the trunk → descend and look UP,
-      // ending framed on the crown (copa), not the seed.
+      // Journey: eye-level at the seed → rise along the trunk into the crown →
+      // the tree passes and only the top of the copa remains, a green cloud cushion.
       const mobile = innerWidth < 760;
-      const camZ = lerp(12.6, 11.2, canopyReveal) - opening * 1.0 + (mobile ? 2.6 : 0);
-      const camY = 1.3 + g * 0.6 - opening * 2.9 - smoothY * 0.25;
+      const camZ = lerp(12.6, 11.2, canopyReveal) - opening * 3.0 + (mobile ? 2.4 : 0);
+      const camY = 1.3 + g * 0.6 - opening * 1.1 - smoothY * 0.25;    // crane low to look up
       const camX = smoothX * 0.5;
       camera.position.set(camX, camY, camZ);
-      camera.lookAt(0, lerp(0.4, 2.2, g), 0);
+      camera.lookAt(0, lerp(0.4, 2.3, g) + opening * 1.6, 0);          // aim into the dense copa
 
       // accent per chapter, applied to core light + energy (controlled colour)
       if (chapterIndex !== lastChapter){
